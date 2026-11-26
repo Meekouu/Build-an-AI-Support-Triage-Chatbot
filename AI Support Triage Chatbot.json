@@ -1,0 +1,928 @@
+{
+  "name": "AI Support Triage Chatbot",
+  "nodes": [
+    {
+      "parameters": {
+        "options": {
+          "responseMode": "responseNodes"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.5,
+      "position": [
+        -448,
+        128
+      ],
+      "id": "1105a92f-354b-484a-8b4a-5420359b4f97",
+      "name": "When chat message received",
+      "webhookId": "0fcd67d3-f906-4339-9b7d-f13eeb079a0b"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Conversation so far:\n{{ $json.transcript }}\n\nLatest customer message:\n{{ $json.newMessage }}",
+        "hasOutputParser": true,
+        "messages": {
+          "messageValues": [
+            {
+              "type": "=SystemMessagePromptTemplate",
+              "message": "=You extract support ticket fields from a conversation. Never guess.\nIf the customer's name is not stated, return \"\". If the problem is too vague\nto describe, return \"\". Category must be billing, technical, account, general,\nor unknown. Severity is 1-5 based on business impact (5 = system down,\n1 = cosmetic), or 0 if you cannot tell. If anything is missing, write ONE short,\nfriendly follow_up_question asking for it. Otherwise leave it \"\".\n\n\"Only extract issue_summary and severity from explicit problems stated in the conversation. If the user only provides their name or greeting without describing an actual issue, leave issue_summary empty (\"\") and severity as 0.\""
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        352,
+        128
+      ],
+      "id": "9b39e4ed-0e2d-4dc9-b11b-60fe2abecbbd",
+      "name": "Basic LLM Chain"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        360,
+        344
+      ],
+      "id": "f6424fc3-a2d9-4123-82c9-5e187d47f8d0",
+      "name": "Google Gemini Chat Model",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "wDnQF0ZhfzLQX8wZ",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"customer_name\": \"Name\",\n  \"issue_summary\": \"Report export crashes the system\",\n  \"category\": \"technical\",\n  \"severity\": 3,\n  \"follow_up_question\": \"\"\n}"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        488,
+        344
+      ],
+      "id": "c277ab97-0e14-4bf3-8072-ecb607d3b94e",
+      "name": "Structured Output Parser"
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('When chat message received').item.json.sessionId }}"
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.4,
+      "position": [
+        4040,
+        120
+      ],
+      "id": "dcd3c4eb-1943-4417-8b76-59fdf1a677ef",
+      "name": "Simple Memory",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryManager",
+      "typeVersion": 1.1,
+      "position": [
+        -224,
+        128
+      ],
+      "id": "5986645b-d9fa-42b8-8ecc-e5a348e7164c",
+      "name": "Chat Memory Manager"
+    },
+    {
+      "parameters": {
+        "jsCode": "const trigger = $('When chat message received').first().json;\nconst history = $input.first()?.json?.messages ?? [];\n\nconst lines = history.map(m => {\n  if (m.human) return `Customer: ${m.human}`;\n  if (m.ai) return `Assistant: ${m.ai}`;\n  const text = m.kwargs?.content ?? m.content ?? '';\n  return `${m.type === 'human' ? 'Customer' : 'Assistant'}: ${text}`;\n});\n\nreturn [{ json: {\n  newMessage: trigger.chatInput,\n  transcript: lines.join('\\n')\n}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        128,
+        128
+      ],
+      "id": "95c0beaa-d0e3-416b-9d89-9566bdcc1ffc",
+      "name": "Build Context"
+    },
+    {
+      "parameters": {
+        "jsCode": "const out = $input.first().json.output;\nconst ctx = $('Build Context').first().json;\n\nconst customerName = out.customer_name?.trim() || '';\nconst hasValidName = customerName.length >= 2 && !['unknown', 'anonymous', 'test', 'spam', 'n/a', 'none'].includes(customerName.toLowerCase());\n\nconst sev = Number(out.severity);\nconst isValidSev = Number.isInteger(sev) && sev >= 1 && sev <= 5;\n\nconst missing = [];\nif (!hasValidName) missing.push('your name');\nif (!out.issue_summary?.trim() || out.issue_summary.length < 15) missing.push('what went wrong');\nif (!['billing', 'technical', 'account', 'general'].includes(out.category)) missing.push('the type of issue');\nif (!isValidSev) missing.push('how much this is affecting you');\n\n// Flag submissions without a real name as potential spam\nconst is_spam = !hasValidName;\nconst is_complete = missing.length === 0 && !is_spam;\n\nconst followUp = is_spam\n  ? 'To prevent spam, please provide your full name before we can log or escalate this ticket.'\n  : (out.follow_up_question?.trim() || `Could you tell me a bit more about ${missing.join(' and ')}?`);\n\nreturn [{\n  json: {\n    is_complete,\n    is_spam,\n    status: is_spam ? 'rejected_spam' : (is_complete ? 'valid' : 'incomplete'),\n    follow_up_question: followUp,\n    newMessage: ctx.newMessage,\n    payload: {\n      ticket_id: 'TICK-' + Date.now().toString().slice(-6),\n      customer_tier: 'standard',\n      customer_name: customerName || 'UNVERIFIED_SPAM',\n      message: out.issue_summary,\n      severity: sev,\n      priority_hint: sev >= 4 ? 'high' : 'normal'\n    }\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        704,
+        128
+      ],
+      "id": "ffc1c4ae-2c7f-4ffc-aa4b-a59249961b43",
+      "name": "Validate"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "086d7ab0-3db0-4a10-aed7-11e7e3e215bf",
+              "leftValue": "={{ $json.is_complete }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        928,
+        128
+      ],
+      "id": "f61d07ab-6ec9-4c5a-a039-44a2aec41382",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "48c27c62-a6a7-487a-aa8f-9560c548f2f6",
+              "name": "output",
+              "value": "={{ $('If').first().json.follow_up_question }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1504,
+        336
+      ],
+      "id": "7962ec22-c0da-4189-8b09-162da30e97e7",
+      "name": "Follow-up"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/webhook/63787399-1fbe-4ca5-afb4-83f56c8c7ec0",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "value": "={{ JSON.stringify($('Validate').first().json.payload) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3520,
+        128
+      ],
+      "id": "5bd62366-ecfd-4ab2-91af-9e34c48092e5",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "905ce125-3e09-4132-8fb0-195ca21a1406",
+              "leftValue": "={{ $('Validate').first().json.payload.severity }}",
+              "rightValue": 5,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1504,
+        32
+      ],
+      "id": "5b69b65a-9485-4b79-9907-a2b72fd02ac4",
+      "name": "Critical"
+    },
+    {
+      "parameters": {
+        "jsCode": "const r = $input.first().json;\nconst v = $('Validate').first().json;\n\nconst queues = {\n  technical: 'Technical Support',\n  billing: 'Billing',\n  account: 'Account Services',\n  general: 'General Support'\n};\n\nconst queue = queues[v.category] ?? 'General Support';\nconst agent = r.agent ?? r.on_call_agent ?? r.assignedTo ?? r.name ?? 'our on-call team';\nconst high = v.payload.severity >= 4;\n\nconst output =\n`Thanks, ${v.payload.customer_name}. Your ticket ${v.payload.ticket_id} has been created.\n\nQueue: ${queue}\nOn-call agent: ${agent}\nPriority: ${high ? 'High. We are treating this as urgent.' : 'Standard'}\n\n${high ? 'Expect a response very soon.' : 'We will get back to you shortly.'}`;\n\nreturn [{ json: { output } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3744,
+        128
+      ],
+      "id": "de92318b-f276-40df-974a-b075bf328c93",
+      "name": "Confirmation"
+    },
+    {
+      "parameters": {
+        "mode": "delete"
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryManager",
+      "typeVersion": 1.1,
+      "position": [
+        1152,
+        32
+      ],
+      "id": "ca0ffe5c-8e9d-4c92-8984-8b43151a09d5",
+      "name": "Clear"
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "messages": {
+          "messageValues": [
+            {
+              "type": "user",
+              "message": "={{ $json.newMessage }}"
+            },
+            {
+              "type": "ai",
+              "message": "={{ $json.follow_up_question }}"
+            }
+          ]
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryManager",
+      "typeVersion": 1.1,
+      "position": [
+        1152,
+        336
+      ],
+      "id": "b26514b9-b073-4e68-a219-9e4008d6793d",
+      "name": "Add"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://discord.com/api/v10/channels/1575511852664758304/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  content: \"🚨 CRITICAL ticket \" + $('Validate').first().json.payload.ticket_id + \"\\n\" +\n           $('Validate').first().json.payload.customer_name + \": \" +\n           $('Validate').first().json.payload.message + \"\\n\\n\" +\n           \"React ✅ to approve or ❌ to reject.\"\n}) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1728,
+        -48
+      ],
+      "id": "08e8aab5-14a8-404b-97e7-0e22090745a9",
+      "name": "Send Alert",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "mjylRqeCdyRg7rBp",
+          "name": "Discord Bot Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "amount": 1
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2176,
+        -48
+      ],
+      "id": "e8c224d7-544c-4629-b8f3-dd10811d2051",
+      "name": "Wait",
+      "webhookId": "e2006b7d-4f5a-471d-a035-9ec4ed16daff"
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://discord.com/api/v10/channels/1575511852664758304/messages/{{ $('Send Alert').first().json.id }}/reactions/%E2%9C%85/@me",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1952,
+        -48
+      ],
+      "id": "61187cf7-9b1b-466a-afb8-f6e3b27699f1",
+      "name": "Add1",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "mjylRqeCdyRg7rBp",
+          "name": "Discord Bot Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://discord.com/api/v10/channels/1575511852664758304/messages/{{ $('Send Alert').first().json.id }}/reactions/%E2%9D%8C/@me",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2400,
+        -48
+      ],
+      "id": "21682577-160d-4106-bded-ef47b57a40d5",
+      "name": "Add2",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "mjylRqeCdyRg7rBp",
+          "name": "Discord Bot Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "=https://discord.com/api/v10/channels/1575511852664758304/messages/{{ $('Send Alert').first().json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2848,
+        -128
+      ],
+      "id": "9773679d-8149-4c43-b7f2-e7b453938733",
+      "name": "Get Message",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "mjylRqeCdyRg7rBp",
+          "name": "Discord Bot Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const msg = $input.first().json;\nconst reactions = msg.reactions ?? [];\n\nconst humans = (name) => {\n  const r = reactions.find(x => x.emoji?.name === name);\n  return r ? r.count - (r.me ? 1 : 0) : 0;\n};\n\nlet decision = 'pending';\nif (humans('❌') > 0) decision = 'rejected';\nelse if (humans('✅') > 0) decision = 'approved';\nelse if ($runIndex >= 40) decision = 'timeout';\n\n// Keep the original text and append RESOLVED (or replace the whole text with \"RESOLVED\")\nconst resolvedContent = decision !== 'pending' \n  ? `**RESOLVED (${decision.toUpperCase()})**\\n~~${msg.content}~~` \n  : msg.content;\n\nreturn [{ \n  json: { \n    decision,\n    resolvedContent\n  } \n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3072,
+        -128
+      ],
+      "id": "052401d0-a18a-4cbe-b8e0-2af5a4ada882",
+      "name": "Descision"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "Rule 1",
+                    "rightValue": "approved",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "cd565bc1-7e41-4bb1-a2fc-69b482dc6d41"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "5310bfc4-f874-4684-8636-f26732410a09",
+                    "leftValue": "Rule 2",
+                    "rightValue": "pending",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        3296,
+        -64
+      ],
+      "id": "7056c7f8-4c2c-4e1e-a9d7-778a8eac1427",
+      "name": "Switch"
+    },
+    {
+      "parameters": {
+        "amount": 15
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2624,
+        -48
+      ],
+      "id": "19003d65-902a-4e22-8691-39ca19e1c0f3",
+      "name": "Wait15",
+      "webhookId": "e2006b7d-4f5a-471d-a035-9ec4ed16daff"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "940f124a-fe04-47ba-997c-fa14326d1275",
+              "name": "output",
+              "value": "Your ticket needs further review before escalation. A team member will contact you.",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3520,
+        -96
+      ],
+      "id": "86e9d880-3576-4d8b-8874-3b2591d46835",
+      "name": "Declined"
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://discord.com/api/v10/channels/1575511852664758304/messages/{{ $('Send Alert').first().json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "content",
+              "value": "={{ $('Descision').item.json.resolvedContent }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3744,
+        -96
+      ],
+      "id": "626dab16-65a5-4531-a14c-a75278167c22",
+      "name": "Resolved",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "mjylRqeCdyRg7rBp",
+          "name": "Discord Bot Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "message": "=Your critical escalation has been reviewed and marked as RESOLVED",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chat",
+      "typeVersion": 1.3,
+      "position": [
+        4320,
+        -96
+      ],
+      "id": "ffaae6ba-31aa-477c-b2bd-475551a782e3",
+      "name": "Chat",
+      "webhookId": "677dbeae-874c-4422-b0a5-4251a006a7a2"
+    },
+    {
+      "parameters": {
+        "message": "={{ $('If').first().json.is_spam ? '⚠️ ' + $('If').first().json.follow_up_question : $('If').first().json.follow_up_question }}",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chat",
+      "typeVersion": 1.3,
+      "position": [
+        1728,
+        336
+      ],
+      "id": "279d9346-8b42-453b-9a47-fd407890de39",
+      "name": "Chat1",
+      "webhookId": "e5813d4d-31cb-436c-a42e-b250c8c38e9e"
+    },
+    {
+      "parameters": {
+        "mode": "delete",
+        "deleteMode": "all"
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryManager",
+      "typeVersion": 1.1,
+      "position": [
+        3968,
+        -96
+      ],
+      "id": "7cfcf481-608e-4c28-ad52-f70728f15943",
+      "name": "Delete Memory"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When chat message received": {
+      "main": [
+        [
+          {
+            "node": "Chat Memory Manager",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simple Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Chat Memory Manager",
+            "type": "ai_memory",
+            "index": 0
+          },
+          {
+            "node": "Add",
+            "type": "ai_memory",
+            "index": 0
+          },
+          {
+            "node": "Clear",
+            "type": "ai_memory",
+            "index": 0
+          },
+          {
+            "node": "Delete Memory",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat Memory Manager": {
+      "main": [
+        [
+          {
+            "node": "Build Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Context": {
+      "main": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Basic LLM Chain": {
+      "main": [
+        [
+          {
+            "node": "Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Clear",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Add",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request": {
+      "main": [
+        [
+          {
+            "node": "Confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critical": {
+      "main": [
+        [
+          {
+            "node": "Send Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clear": {
+      "main": [
+        [
+          {
+            "node": "Critical",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add": {
+      "main": [
+        [
+          {
+            "node": "Follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Alert": {
+      "main": [
+        [
+          {
+            "node": "Add1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add1": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait": {
+      "main": [
+        [
+          {
+            "node": "Add2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add2": {
+      "main": [
+        [
+          {
+            "node": "Wait15",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Message": {
+      "main": [
+        [
+          {
+            "node": "Descision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Descision": {
+      "main": [
+        [
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait15",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Declined",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait15": {
+      "main": [
+        [
+          {
+            "node": "Get Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Declined": {
+      "main": [
+        [
+          {
+            "node": "Resolved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolved": {
+      "main": [
+        [
+          {
+            "node": "Delete Memory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Follow-up": {
+      "main": [
+        [
+          {
+            "node": "Chat1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Memory": {
+      "main": [
+        [
+          {
+            "node": "Chat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "726fce40-73ec-42fc-9943-a0d6cc92ab9a",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "c08a37304bdbd99d11d15b7833971de7b710baec98f20927305bb5017490cbcf"
+  },
+  "nodeGroups": [],
+  "id": "hrFevkYJgK2xk0AO",
+  "tags": []
+}
